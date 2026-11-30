@@ -6,7 +6,8 @@
     maintain.py readme       pushes README.md to the Modrinth, 67minecraft and CurseForge pages set in gradle.properties
 
 A bump passes when the mod assembles, builds with its tests and Spotless check, and its dev server starts and stops
-cleanly, the checks GTNH's build-and-test runs. Run it from the mod's folder. GitHub work goes through the gh CLI,
+cleanly, the checks GTNH's build-and-test runs. --client-only skips the dev server, as build-and-test's client-only
+does. Run it from the mod's folder. GitHub work goes through the gh CLI,
 with GH_TOKEN set; --dry-run only prints what it would do there.
 """
 
@@ -40,6 +41,8 @@ README_LABEL = "readme sync"
 BOT_NAME = "github-actions[bot]"
 BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
 LOG_TAIL_LINES = 80
+# Set by --client-only: the mod only runs on the client, so it has no dev server to start
+CLIENT_ONLY = False
 USER_AGENT = "AngelicIndustries/mod-workflows (https://github.com/AngelicIndustries/mod-workflows)"
 # CurseForge's authors site sits behind Cloudflare and expects a browser
 BROWSER_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"
@@ -127,6 +130,8 @@ def checks(project: Path, server_timeout: int) -> CheckResult:
     code, output = run(build, project)
     if code != 0:
         return CheckResult(False, "build and tests", output)
+    if CLIENT_ONLY:
+        return CheckResult(True)
 
     for report in crash_reports(project):
         report.unlink()
@@ -393,12 +398,19 @@ def baseline_body(result: CheckResult) -> str:
             + run_url() + ".\n\n```\n" + result.tail() + "\n```")
 
 
+def passed_checks() -> str:
+    """What a passing check did, for PR texts."""
+    if CLIENT_ONLY:
+        return "assembled and built with its tests"
+    return "assembled, built with its tests and started its dev server"
+
+
 def deps_pr_body(bumps: List[Bump], required: Optional[List[Bump]] = None) -> str:
     rows = "\n".join("| `" + b.coordinate + "` | " + b.current + " | " + b.shown
                      + (" (needed: " + b.current + " is gone from its Maven)" if required and b in required else "")
                      + " |" for b in bumps)
     return ("| Dependency | From | To |\n|---|---|---|\n" + rows + "\n\n"
-            "The mod assembled, built with its tests and started its dev server with these: " + run_url() + ".\n\n"
+            "The mod " + passed_checks() + " with these: " + run_url() + ".\n\n"
             "Add a dependency to `" + IGNORE_FILE + "` to stop these updates.")
 
 
@@ -519,8 +531,8 @@ def cmd_buildscript(args: argparse.Namespace) -> int:
     if result.ok:
         push_branch(project, BUILDSCRIPT_BRANCH, base, title, changed, args.dry_run)
         github.upsert_pr(BUILDSCRIPT_BRANCH, base, title,
-                         "From " + before + " to " + after + ". The mod assembled, built with its tests and started "
-                         "its dev server with it: " + run_url() + ".", BUILDSCRIPT_LABEL)
+                         "From " + before + " to " + after + ". The mod " + passed_checks() + " with it: " + run_url()
+                         + ".", BUILDSCRIPT_LABEL)
         github.close_issues(BUILDSCRIPT_LABEL, [], "The buildscript update passes now.")
     else:
         revert(project)
@@ -632,10 +644,13 @@ def main(argv: List[str]) -> int:
     for name in ("deps", "buildscript"):
         command = sub.add_parser(name)
         command.add_argument("--server-timeout", type=int, default=300, help="seconds the dev server may take")
+        command.add_argument("--client-only", action="store_true", help="skip the dev server, for client-only mods")
     readme = sub.add_parser("readme")
     readme.add_argument("--repo", help="owner/repo, when GITHUB_REPOSITORY isn't set")
     readme.add_argument("--branch", help="branch the README images link to (default: the checked out one)")
     args = parser.parse_args(argv)
+    global CLIENT_ONLY
+    CLIENT_ONLY = getattr(args, "client_only", False)
     return {"deps": cmd_deps, "buildscript": cmd_buildscript, "readme": cmd_readme}[args.command](args)
 
 

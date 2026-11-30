@@ -124,6 +124,21 @@ class IsolationTest(unittest.TestCase):
         self.assertEqual([], report.passing)
 
 
+class ClientOnlyTest(unittest.TestCase):
+    def test_client_only_skips_the_dev_server(self):
+        commands = []
+        saved = maintain.run, maintain.CLIENT_ONLY
+        maintain.run = lambda command, cwd, *rest: commands.append(command) or (0, "")
+        maintain.CLIENT_ONLY = True
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                self.assertTrue(maintain.checks(Path(folder), 300).ok)
+        finally:
+            maintain.run, maintain.CLIENT_ONLY = saved
+        self.assertTrue(any("build" in command for command in commands))
+        self.assertFalse(any("runServer" in command for command in commands))
+
+
 class IssuesOffTest(unittest.TestCase):
     def test_reports_go_to_the_summary(self):
         github = maintain.GitHub.__new__(maintain.GitHub)
