@@ -22,6 +22,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -46,6 +47,8 @@ CLIENT_ONLY = False
 USER_AGENT = "AngelicIndustries/mod-workflows (https://github.com/AngelicIndustries/mod-workflows)"
 # CurseForge's authors site sits behind Cloudflare and expects a browser
 BROWSER_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"
+# Seconds to wait before running a check again that a Maven outage or rate limit failed
+RETRY_DELAY = 120
 
 
 # Checks
@@ -56,6 +59,8 @@ class CheckResult:
     ok: bool
     stage: str = ""
     log: str = ""
+    # Set when a Maven was down or rate-limiting: the check says nothing about the mod or the update
+    outage: str = ""
 
     def tail(self, lines: int = LOG_TAIL_LINES) -> str:
         return "\n".join(self.log.rstrip().splitlines()[-lines:])
@@ -79,6 +84,31 @@ def run(command: List[str], cwd: Path, timeout: Optional[int] = None, stdin: Opt
     sys.stdout.write(output)
     sys.stdout.flush()
     return code, output
+
+
+# Gradle's line for a download that failed, and the reasons that come from the Maven rather than the build:
+# rate limits (429), server errors (5xx), timeouts and dropped connections. CurseMaven answers 403 when it rate-limits.
+DOWNLOAD_RE = re.compile(
+    r"Could not (?:GET|HEAD|get resource) '(https?://[^/']+)[^']*'(?:\. Received status code (\d+))?")
+OUTAGE_CAUSE_RE = re.compile(r"(?:Read|Connect|connect) timed out|SocketTimeoutException|Connection reset"
+                             r"|Remote host terminated the handshake|UnknownHostException|NoHttpResponseException")
+
+
+def maven_outage(log: str) -> str:
+    """The Mavens a failed check couldn't download from because they were down or rate-limiting, or ""."""
+    hosts = []
+    timeouts = bool(OUTAGE_CAUSE_RE.search(log))
+    for match in DOWNLOAD_RE.finditer(log):
+        url, status = match.group(1), match.group(2)
+        host = url.split("://", 1)[1]
+        if status:
+            temporary = status == "429" or status.startswith("5") or (status == "403" and "cursemaven.com" in host)
+            what = host + " (HTTP " + status + ")"
+        else:
+            temporary, what = timeouts, host + " (no answer)"
+        if temporary and what not in hosts:
+            hosts.append(what)
+    return ", ".join(hosts)
 
 
 def server_problem(log: str, crash_reports: List[Path]) -> Optional[str]:
@@ -118,18 +148,36 @@ def set_server_port(properties: Path, port: int) -> None:
     properties.write_text("\n".join(lines) + "\n")
 
 
+def failed(stage: str, log: str) -> CheckResult:
+    return CheckResult(False, stage, log, maven_outage(log))
+
+
 def checks(project: Path, server_timeout: int) -> CheckResult:
-    """Assemble, build with tests, then start and stop the dev server."""
+    """Assemble, build with tests, then start and stop the dev server. A check that a Maven outage or rate limit
+    failed runs once more after RETRY_DELAY seconds; if it fails the same way again, the result says so."""
+    result = None
+    for attempt in range(2):
+        if attempt:
+            annotate("notice", "A Maven was unreachable", result.outage + "; the " + result.stage
+                     + " check runs again in " + str(RETRY_DELAY) + "s")
+            time.sleep(RETRY_DELAY)
+        result = checks_once(project, server_timeout)
+        if result.ok or not result.outage:
+            break
+    return result
+
+
+def checks_once(project: Path, server_timeout: int) -> CheckResult:
     gradlew = "./gradlew"
     code, output = run([gradlew, "--build-cache", "--stacktrace", "assemble"], project)
     if code != 0:
-        return CheckResult(False, "assemble", output)
+        return failed("assemble", output)
     build = [gradlew, "--build-cache", "--stacktrace", "build"]
     if shutil.which("xvfb-run"):
         build = ["xvfb-run", "-a", "--server-args=-screen 0 1366x768x24"] + build
     code, output = run(build, project)
     if code != 0:
-        return CheckResult(False, "build and tests", output)
+        return failed("build and tests", output)
     if CLIENT_ONLY:
         return CheckResult(True)
 
@@ -152,7 +200,7 @@ def checks(project: Path, server_timeout: int) -> CheckResult:
     code, output = run([gradlew, "--build-cache", "--stacktrace", "runServer"], project, server_timeout, stop)
     problem = server_problem(output, crash_reports(project))
     if problem:
-        return CheckResult(False, "dev server", output + "\n" + problem)
+        return failed("dev server", output + "\n" + problem)
     return CheckResult(True)
 
 
@@ -227,7 +275,28 @@ class GitHub:
 
 def report_without_issues(title: str, body: str) -> None:
     """Shows what would have been an issue as a warning and in the run's summary."""
-    print("::warning title=Issues are turned off in this repository::" + title)
+    annotate("warning", "Issues are turned off in this repository", title)
+    write_summary(title, body)
+
+
+def report_outage(what: str, result: CheckResult) -> None:
+    """A check a Maven outage failed twice: a warning and a summary entry, never an issue. The next run tries again."""
+    title = "Couldn't check " + what + ": a Maven was unreachable"
+    annotate("warning", title, result.outage + " failed the " + result.stage + " check twice; the next run tries again")
+    write_summary(title, result.outage + " failed the " + result.stage + " check twice, so it says nothing about "
+                  + what + ". Its issues and PR stay as they are until the next run.\n\n```\n" + result.tail()
+                  + "\n```")
+
+
+def annotate(kind: str, title: str, message: str) -> None:
+    """A GitHub Actions annotation, escaped so colons and commas in the title don't cut it short."""
+    def escape(text: str, property_value: bool = False) -> str:
+        text = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+        return text.replace(":", "%3A").replace(",", "%2C") if property_value else text
+    print("::" + kind + " title=" + escape(title, True) + "::" + escape(message), flush=True)
+
+
+def write_summary(title: str, body: str) -> None:
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a", encoding="utf-8") as file:
@@ -293,6 +362,7 @@ class DepsReport:
     together: Optional[CheckResult] = None  # set when every bump passed alone but not together
     baseline: Optional[CheckResult] = None  # set when the mod fails its checks without any bump
     required: List[Bump] = field(default_factory=list)  # bumps the mod can't build without
+    untested: List[tuple] = field(default_factory=list)  # (Bump, CheckResult) a Maven outage kept from being checked
 
 
 def read_ignore(project: Path) -> List[str]:
@@ -370,7 +440,7 @@ def test_bumps(project: Path, tools: Path, state: Path, bumps: List[Bump], serve
         return report
     if len(others) == 1:
         report.passing = list(required)
-        report.failing = [(others[0], result)]
+        (report.untested if result.outage else report.failing).append((others[0], result))
         return report
     passing = []
     for bump in others:
@@ -379,13 +449,16 @@ def test_bumps(project: Path, tools: Path, state: Path, bumps: List[Bump], serve
         if single.ok:
             passing.append(bump)
         else:
-            report.failing.append((bump, single))
+            (report.untested if single.outage else report.failing).append((bump, single))
     report.passing = required + passing
-    if len(passing) > 1 and report.failing:
-        apply(project, tools, state, report.passing)
-        together = checks(project, server_timeout)
-        if not together.ok:
-            report.together = together
+    if len(passing) > 1:
+        if report.failing or report.untested or result.outage:
+            apply(project, tools, state, report.passing)
+            together = checks(project, server_timeout)
+            if not together.ok:
+                report.together = together
+        else:
+            report.together = result  # each passed alone; the first check had them all together
     return report
 
 
@@ -405,12 +478,16 @@ def passed_checks() -> str:
     return "assembled, built with its tests and started its dev server"
 
 
-def deps_pr_body(bumps: List[Bump], required: Optional[List[Bump]] = None) -> str:
+def deps_pr_body(bumps: List[Bump], required: Optional[List[Bump]] = None,
+                 untested: Optional[List[Bump]] = None) -> str:
     rows = "\n".join("| `" + b.coordinate + "` | " + b.current + " | " + b.shown
                      + (" (needed: " + b.current + " is gone from its Maven)" if required and b in required else "")
                      + " |" for b in bumps)
+    skipped = ("A Maven was unreachable while checking " + ", ".join("`" + b.coordinate + "` " + b.shown
+                                                                     for b in untested)
+               + ", so the next run tries again.\n\n") if untested else ""
     return ("| Dependency | From | To |\n|---|---|---|\n" + rows + "\n\n"
-            "The mod " + passed_checks() + " with these: " + run_url() + ".\n\n"
+            "The mod " + passed_checks() + " with these: " + run_url() + ".\n\n" + skipped +
             "Add a dependency to `" + IGNORE_FILE + "` to stop these updates.")
 
 
@@ -433,6 +510,10 @@ def cmd_deps(args: argparse.Namespace) -> int:
     git(project, "checkout", "--", DEPS_FILE)
 
     github.ensure_label(DEPS_LABEL, "0366d6")
+    if report.baseline and report.baseline.outage:
+        report_outage("the mod without updates", report.baseline)
+        print("a Maven outage kept the mod from being checked")
+        return 0
     if report.baseline:
         github.upsert_issue(DEPS_LABEL, "baseline", baseline_title(report.baseline), baseline_body(report.baseline))
         github.close_pr(DEPS_BRANCH, "The mod fails its checks without any update, see the open issue.")
@@ -443,7 +524,13 @@ def cmd_deps(args: argparse.Namespace) -> int:
         title, body = deps_issue(bump, result)
         github.upsert_issue(DEPS_LABEL, bump.coordinate, title, body)
         keys.append(bump.coordinate)
-    if report.together:
+    for bump, result in report.untested:
+        report_outage("the " + bump.coordinate + " update to " + bump.shown, result)
+        keys.append(bump.coordinate)  # its issue, if any, stays open until a run can check it
+    if report.together and report.together.outage:
+        report_outage("the passing updates together", report.together)
+        keys.append("together")
+    elif report.together:
         listed = ", ".join("`" + b.coordinate + "`" for b in report.passing)
         github.upsert_issue(DEPS_LABEL, "together", "Dependency updates pass alone but break the "
                             + report.together.stage + " together",
@@ -452,18 +539,22 @@ def cmd_deps(args: argparse.Namespace) -> int:
         keys.append("together")
     github.close_issues(DEPS_LABEL, keys, "This update passes now, or isn't offered anymore.")
 
-    if report.passing and not report.together:
+    if report.together and report.together.outage:
+        pass  # the PR stays as it is
+    elif report.passing and not report.together:
         apply(project, Path(args.tools), state, report.passing)
         title = "Bump " + (report.passing[0].coordinate.split(":")[1] + " to " + report.passing[0].shown
                            if len(report.passing) == 1 else str(len(report.passing)) + " dependencies")
         message = title + "\n\n" + "\n".join("* " + b.coordinate + " " + b.current + " -> " + b.shown
                                              for b in report.passing)
         push_branch(project, DEPS_BRANCH, base, message, [DEPS_FILE], args.dry_run)
-        github.upsert_pr(DEPS_BRANCH, base, title, deps_pr_body(report.passing, report.required), DEPS_LABEL)
-    else:
+        github.upsert_pr(DEPS_BRANCH, base, title,
+                         deps_pr_body(report.passing, report.required, [b for b, _ in report.untested]), DEPS_LABEL)
+    elif not report.untested:
         github.close_pr(DEPS_BRANCH, "No dependency update passes right now.")
     print("passing: " + ", ".join(b.coordinate for b in report.passing))
     print("failing: " + ", ".join(b.coordinate for b, _ in report.failing))
+    print("untested: " + ", ".join(b.coordinate for b, _ in report.untested))
     return 0
 
 
@@ -528,6 +619,10 @@ def cmd_buildscript(args: argparse.Namespace) -> int:
     after = buildscript_version(project)
     result = checks(project, args.server_timeout)
     title = "Bump the buildscript to " + after
+    if result.outage:
+        revert(project)
+        report_outage("the buildscript update to " + after, result)
+        return 0
     if result.ok:
         push_branch(project, BUILDSCRIPT_BRANCH, base, title, changed, args.dry_run)
         github.upsert_pr(BUILDSCRIPT_BRANCH, base, title,
@@ -538,6 +633,9 @@ def cmd_buildscript(args: argparse.Namespace) -> int:
         revert(project)
         github.close_pr(BUILDSCRIPT_BRANCH, "The buildscript update breaks the build now.")
         base = checks(project, args.server_timeout)
+        if base.outage:
+            report_outage("the mod without the buildscript update", base)
+            return 0
         if not base.ok:
             github.upsert_issue(BUILDSCRIPT_LABEL, "baseline", baseline_title(base), baseline_body(base))
             return 0

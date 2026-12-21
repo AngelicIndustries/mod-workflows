@@ -2,6 +2,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
@@ -31,6 +32,64 @@ class IgnoreFileTest(unittest.TestCase):
     def test_no_file_ignores_nothing(self):
         with tempfile.TemporaryDirectory() as folder:
             self.assertEqual([], maintain.read_ignore(Path(folder)))
+
+
+RATE_LIMITED = ("> Could not resolve com.github.GTNewHorizons:Angelica:2.2.59.\n"
+                "Caused by: org.gradle.internal.resource.transport.http.HttpErrorStatusCodeException: Could not GET "
+                "'https://repo.maven.apache.org/maven2/com/github/GTNewHorizons/Angelica/2.2.59/Angelica-2.2.59.pom'. "
+                "Received status code 429 from server: Too Many Requests")
+
+
+class MavenOutageTest(unittest.TestCase):
+    def test_rate_limits_and_server_errors_are_outages(self):
+        self.assertEqual("repo.maven.apache.org (HTTP 429)", maintain.maven_outage(RATE_LIMITED))
+        self.assertEqual("nexus.gtnewhorizons.com (HTTP 522)", maintain.maven_outage(
+            "Could not HEAD 'https://nexus.gtnewhorizons.com/repository/public/a/b/1/b-1.pom'. "
+            "Received status code 522 from server: <unknown>"))
+
+    def test_cursemaven_403_is_a_rate_limit(self):
+        self.assertEqual("cursemaven.com (HTTP 403)", maintain.maven_outage(
+            "Could not GET 'https://cursemaven.com/curse/maven/x-1/2/x-1-2.pom'. "
+            "Received status code 403 from server: Forbidden"))
+
+    def test_403_elsewhere_is_not(self):
+        self.assertEqual("", maintain.maven_outage(
+            "Could not GET 'https://maven.example.com/a/b/1/b-1.pom'. Received status code 403 from server: Forbidden"))
+
+    def test_timeouts_are_outages(self):
+        self.assertEqual("gregtech.overminddl1.com (no answer)", maintain.maven_outage(
+            "Could not GET 'https://gregtech.overminddl1.com/a/b/1/b-1.pom'.\n> Read timed out"))
+
+    def test_real_failures_are_not(self):
+        self.assertEqual("", maintain.maven_outage("> Could not find com.github.GTNewHorizons:Angelica:2.2.59."))
+        self.assertEqual("", maintain.maven_outage("error: cannot find symbol\n> Compilation failed"))
+        self.assertEqual("", maintain.maven_outage("Loading...\nthe server did not finish starting"))
+
+    def test_an_outage_runs_the_checks_again(self):
+        results = [maintain.CheckResult(False, "assemble", RATE_LIMITED, "repo.maven.apache.org (HTTP 429)"),
+                   maintain.CheckResult(True)]
+        saved = maintain.checks_once, maintain.RETRY_DELAY
+        maintain.checks_once, maintain.RETRY_DELAY = lambda project, timeout: results.pop(0), 0
+        try:
+            self.assertTrue(maintain.checks(Path("."), 300).ok)
+        finally:
+            maintain.checks_once, maintain.RETRY_DELAY = saved
+        self.assertEqual([], results)
+
+    def test_a_real_failure_runs_once(self):
+        results = [maintain.CheckResult(False, "build and tests", "Compilation failed"), maintain.CheckResult(True)]
+        saved = maintain.checks_once
+        maintain.checks_once = lambda project, timeout: results.pop(0)
+        try:
+            self.assertFalse(maintain.checks(Path("."), 300).ok)
+        finally:
+            maintain.checks_once = saved
+        self.assertEqual(1, len(results))
+
+    def test_annotation_titles_are_escaped(self):
+        with mock.patch("builtins.print") as printed:
+            maintain.annotate("warning", "Couldn't check a:b, 2.0", "50% done\nnext")
+        self.assertEqual("::warning title=Couldn't check a%3Ab%2C 2.0::50%25 done%0Anext", printed.call_args[0][0])
 
 
 class ServerCheckTest(unittest.TestCase):
@@ -76,11 +135,16 @@ class IsolationTest(unittest.TestCase):
     def tearDown(self):
         maintain.apply, maintain.checks, maintain.git = self.saved
 
-    def fake_checks(self, broken, base_ok=True):
+    def fake_checks(self, broken, base_ok=True, down=(), base_down=False):
+        """Sets with a bump in broken fail; with one in down, a Maven outage fails them."""
         def checks(project, timeout):
             current = self.applied[-1]
             if not current:
+                if base_down:
+                    return maintain.CheckResult(False, "assemble", RATE_LIMITED, "repo.maven.apache.org (HTTP 429)")
                 return maintain.CheckResult(base_ok, "" if base_ok else "dev server", "base")
+            if any(b.coordinate in down for b in current):
+                return maintain.CheckResult(False, "assemble", RATE_LIMITED, "repo.maven.apache.org (HTTP 429)")
             bad = [b for b in current if b.coordinate in broken]
             return maintain.CheckResult(not bad, "dev server" if bad else "", "log")
         return checks
@@ -115,6 +179,29 @@ class IsolationTest(unittest.TestCase):
         self.assertEqual(["a:a", "c:c"], [b.coordinate for b in report.passing])
         self.assertEqual(["b:b"], [b.coordinate for b, _ in report.failing])
         self.assertIn("(needed: 1 is gone from its Maven)", maintain.deps_pr_body(report.passing, report.required))
+
+    def test_an_outage_blames_no_bump(self):
+        maintain.checks = self.fake_checks({"b:b"}, down={"c:c"})
+        report = maintain.test_bumps(Path("."), Path("."), Path("."), self.bumps(), 300)
+        self.assertEqual(["a:a"], [b.coordinate for b in report.passing])
+        self.assertEqual(["b:b"], [b.coordinate for b, _ in report.failing])
+        self.assertEqual(["c:c"], [b.coordinate for b, _ in report.untested])
+        body = maintain.deps_pr_body(report.passing, report.required, [b for b, _ in report.untested])
+        self.assertIn("A Maven was unreachable while checking `c:c` 2, so the next run tries again.", body)
+
+    def test_an_outage_without_updates_is_no_baseline_failure(self):
+        maintain.checks = self.fake_checks({"b:b"}, base_down=True)
+        report = maintain.test_bumps(Path("."), Path("."), Path("."), self.bumps(), 300)
+        self.assertEqual("repo.maven.apache.org (HTTP 429)", report.baseline.outage)
+        self.assertEqual([], report.failing)
+
+    def test_bumps_that_only_break_together_are_reported(self):
+        def checks(project, timeout):
+            return maintain.CheckResult(len(self.applied[-1]) != 3, "build", "log")
+        maintain.checks = checks
+        report = maintain.test_bumps(Path("."), Path("."), Path("."), self.bumps(), 300)
+        self.assertEqual(3, len(report.passing))
+        self.assertIsNotNone(report.together)
 
     def test_a_broken_mod_blames_no_bump(self):
         maintain.checks = self.fake_checks({"b:b"}, base_ok=False)
