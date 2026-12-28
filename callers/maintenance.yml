@@ -5,6 +5,8 @@ name: Maintenance
 # .github/dependency-updates.ignore.
 on:
   schedule:
+    # Give each mod its own time on Monday morning (UTC): runs that all start together get turned away by
+    # raw.githubusercontent.com and the Mavens
     - cron: "17 5 * * 1"
   workflow_dispatch:
 
