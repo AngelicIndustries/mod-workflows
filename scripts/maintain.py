@@ -89,7 +89,8 @@ def run(command: List[str], cwd: Path, timeout: Optional[int] = None, stdin: Opt
 # Gradle's line for a download that failed, and the reasons that come from the Maven rather than the build:
 # rate limits (429), server errors (5xx), timeouts and dropped connections. CurseMaven answers 403 when it rate-limits.
 DOWNLOAD_RE = re.compile(
-    r"Could not (?:GET|HEAD|get resource) '(https?://[^/']+)[^']*'(?:\. Received status code (\d+))?")
+    r"Could not (?:GET|HEAD|get resource) '(https?://[^/']+)[^']*'(?:\. Received status code (\d+))?"
+    r"|(https?://[^/\s']+)\S*\s+received http code (\d+)")  # Spotless fetching its settings
 OUTAGE_CAUSE_RE = re.compile(r"(?:Read|Connect|connect) timed out|SocketTimeoutException|Connection reset"
                              r"|Remote host terminated the handshake|UnknownHostException|NoHttpResponseException")
 
@@ -99,7 +100,7 @@ def maven_outage(log: str) -> str:
     hosts = []
     timeouts = bool(OUTAGE_CAUSE_RE.search(log))
     for match in DOWNLOAD_RE.finditer(log):
-        url, status = match.group(1), match.group(2)
+        url, status = match.group(1) or match.group(3), match.group(2) or match.group(4)
         host = url.split("://", 1)[1]
         if status:
             temporary = status == "429" or status.startswith("5") or (status == "403" and "cursemaven.com" in host)
@@ -579,6 +580,31 @@ def buildscript_version(project: Path) -> str:
     return "the latest version"
 
 
+def keep_properties(project: Path) -> None:
+    """updateBuildScript rewrites gradle.properties from GTNH's template, dropping the mod's own comments, order and
+    non-GTNH properties; the mod keeps its own."""
+    if subprocess.run(["git", "cat-file", "-e", "HEAD:gradle.properties"], cwd=project,
+                      capture_output=True).returncode == 0:
+        git(project, "checkout", "HEAD", "--", "gradle.properties")
+
+
+def changed_files(project: Path) -> List[str]:
+    """The files the update changed. git status also lists files committed with line endings .gitattributes would
+    convert; their bytes are untouched, and committing them would convert them, corrupting binaries."""
+    changed = []
+    for entry in git(project, "status", "--porcelain", "-z", "--untracked-files=all").split("\0"):
+        path = entry[3:]
+        if not path or path.startswith((".mod-workflows", ".modded-tools")):
+            continue
+        before = subprocess.run(["git", "rev-parse", "--verify", "-q", "HEAD:" + path], cwd=project,
+                                capture_output=True, text=True).stdout.strip()
+        if before and (project / path).is_file() and git(project, "hash-object", "--no-filters", "--",
+                                                          path).strip() == before:
+            continue
+        changed.append(path)
+    return changed
+
+
 def revert(project: Path) -> None:
     """Drops the working tree changes, including files a buildscript upgrade added."""
     git(project, "checkout", "--", ".")
@@ -604,8 +630,8 @@ def cmd_buildscript(args: argparse.Namespace) -> int:
         code, output = run(["./gradlew", "updateBuildScript"], project)
         if code != 0:
             raise RuntimeError("updateBuildScript after the major upgrade failed")
-    changed = [line[3:] for line in git(project, "status", "--porcelain").splitlines()
-               if line.strip() and not line[3:].startswith((".mod-workflows", ".modded-tools"))]
+    keep_properties(project)
+    changed = changed_files(project)
     github.ensure_label(BUILDSCRIPT_LABEL, "5319e7")
     # Rewritten comments or whitespace alone aren't an update
     if changed and buildscript_version(project) == before and wrapper_version(project) == before_wrapper:

@@ -1,4 +1,5 @@
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -59,6 +60,12 @@ class MavenOutageTest(unittest.TestCase):
     def test_timeouts_are_outages(self):
         self.assertEqual("gregtech.overminddl1.com (no answer)", maintain.maven_outage(
             "Could not GET 'https://gregtech.overminddl1.com/a/b/1/b-1.pom'.\n> Read timed out"))
+
+    def test_spotless_settings_download_is_an_outage(self):
+        self.assertEqual("raw.githubusercontent.com (HTTP 503)", maintain.maven_outage(
+            "> Could not create task ':spotlessJava'.\n"
+            "   > https://raw.githubusercontent.com/GTNewHorizons/ExampleMod1.7.10/0.2.2/gtnhShared/"
+            "spotless.eclipseformat.xml\n     received http code 503\n"))
 
     def test_real_failures_are_not(self):
         self.assertEqual("", maintain.maven_outage("> Could not find com.github.GTNewHorizons:Angelica:2.2.59."))
@@ -209,6 +216,48 @@ class IsolationTest(unittest.TestCase):
         self.assertIsNotNone(report.baseline)
         self.assertEqual([], report.failing)
         self.assertEqual([], report.passing)
+
+
+class BuildscriptFilesTest(unittest.TestCase):
+    """What a buildscript update commits, in a real repository."""
+
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.project = Path(self.folder.name)
+        self.git("init", "-q")
+        (self.project / ".gitattributes").write_text("* text eol=lf\n*.jar binary\n")
+        (self.project / "gradle.properties").write_text("# The mod's own comment\nmodId = test\n")
+        (self.project / "settings.gradle.kts").write_text('id("gtnhsettingsconvention") version("2.0.36")\n')
+        self.git("add", ".")
+        # Committed with CRLF before the attributes applied, like mo-creatures-legacy's lang file and stray class
+        (self.project / "zh_CN.lang").write_bytes(b"a=b\r\nc=d\r\n")
+        (self.project / "Snake.class").write_bytes(b"\xca\xfe\xba\xbe\r\n\x00")
+        self.git("-c", "core.autocrlf=false", "update-index", "--add", "--cacheinfo",
+                 "100644," + self.blob("zh_CN.lang") + ",zh_CN.lang")
+        self.git("update-index", "--add", "--cacheinfo", "100644," + self.blob("Snake.class") + ",Snake.class")
+        self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init")
+
+    def tearDown(self):
+        self.folder.cleanup()
+
+    def git(self, *args):
+        return subprocess.run(["git", *args], cwd=self.project, check=True, capture_output=True, text=True).stdout
+
+    def blob(self, path):
+        return self.git("hash-object", "-w", "--no-filters", path).strip()
+
+    def test_only_real_changes_are_committed_and_properties_stay(self):
+        (self.project / "settings.gradle.kts").write_text('id("gtnhsettingsconvention") version("2.0.37")\n')
+        (self.project / "gradle.properties").write_text("# GTNH's template\nmodId = test\ncurseForgeEnvironments =\n")
+        (self.project / "gradle").mkdir()
+        (self.project / "gradle" / "gradle-daemon-jvm.properties").write_text("toolchainVersion=25\n")
+        # Touching the CRLF files makes git status list them, as it does in a fresh CI checkout
+        os.utime(self.project / "zh_CN.lang", None)
+        os.utime(self.project / "Snake.class", None)
+        maintain.keep_properties(self.project)
+        changed = sorted(maintain.changed_files(self.project))
+        self.assertEqual(["gradle/gradle-daemon-jvm.properties", "settings.gradle.kts"], changed)
+        self.assertEqual("# The mod's own comment\nmodId = test\n", (self.project / "gradle.properties").read_text())
 
 
 class ClientOnlyTest(unittest.TestCase):
